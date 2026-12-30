@@ -1,0 +1,935 @@
+================================================================================
+SECTION 1: PROJECT PROMPT
+================================================================================
+
+Create a CS1.6 clone from scratch in a simple pure C11+SDL3 codebase according to the algorithms proposed in the attached research paper, using modern fixxed-step input-buffered physics that runs at 256hz, simple, modern netcode. Multi-threaded, and ultra-lightweight both for server and client. This game targets 1000fps with sub-millisecond tick rates and zero net jitter on everything from a mobile phone, console, to high end PCs.
+
+Your deliverables are a complete, clean, modern, elegant, simple C11 repository containing both the server and client implementations, capable of running seamlessly across all target platforms with zero configuration. You can only use posix shell, make, cc, and the SDL3 + SDL_GPU libraries on the system.
+
+
+================================================================================
+SECTION 2: 1.Zero-Overhead 8-Byte B-BIH Research Paper-1.pdf
+================================================================================
+
+Zero-Overhead Native Fixed-Point 8-Byte B-BIH with
+Ostensibly-Implicit Linearization and Garth-Joy
+Interval Cost Heuristic in ISO C11
+Systems Architecture & Real-Time Ray Tracing Technical Specification
+November 2026
+
+Abstract
+Real-time ray tracing and spatial query acceleration on constrained hardware-including
+low-power embedded processors, microcontrollers, and integrated GPUs (iGPUs) sharing
+unified system memory-are fundamentally bottlenecked by memory bandwidth, cache-
+line utilization, and pointer-chasing latency. Traditional Bounding Volume Hierarchies (BVHs)
+require 32 to 64 bytes per node, while naive implicit binary trees eliminate pointers at
+the cost of up to 50% wasted memory from virtual node padding when indexing non-
+power-of-two primitive counts. This paper presents the design, mathematical formula-
+tion, and complete ISO C11 implementation of an ultra-compact 8-byte (64-bit) Hybrid
+Bounded Bounding Interval Hierarchy (OI-B-BIH). By synthesizing Wächter and Keller's
+(2006) single-axis bounding interval splitting with conservative 16-bit fixed-point quantiza-
+tion, Garth and Joy's (2010) linear-time local interval cost heuristic (C_BIH_Local = L_d * N_L + R_d * N_R),
+and Chitalu et al.'s (2020) Binary Ostensibly-Implicit Tree bit-shift indexing, we pack
+all spatial planes, structural topology, and leaf metadata into a single 64-bit word. Exactly
+eight complete nodes reside within a single 64-byte L1 cache line, virtual node padding is
+completely eliminated across arbitrary primitive counts, and the entire acceleration struc-
+ture is linearized into a pointerless, NanoVDB-style flat byte buffer ready for zero-copy
+DMA or shared virtual memory transfer to integrated GPUs.
+Keywords: Ray Tracing, Bounding Interval Hierarchy, Ostensibly-Implicit Trees, Garth-Joy
+Heuristic, Fixed-Point Quantization, Zero-Copy iGPU Memory, ISO C11.
+
+1 Introduction and Architectural Motivation
+Accelerating ray-scene intersections and unstructured spatial queries on resource-constrained
+architectures requires minimizing both the static memory footprint of the hierarchy and the
+dynamic memory bandwidth consumed during traversal. Existing acceleration structures
+force severe architectural trade-offs:
+- Spatial Partitioning (kd-Trees): While axis-aligned kd-trees offer fast front-to-back plane
+traversal, primitives overlapping a splitting plane must be duplicated across both child
+volumes. As demonstrated by Wächter and Keller [1], worst-case scenes can inflate tri-
+angle index references by up to 400x and node counts by 40x, making a priori memory
+allocation impossible on embedded targets.
+- Classical Object Partitioning (AABB BVHs): Storing full 3D Axis-Aligned Bounding Boxes
+(six 32-bit floats) alongside child pointers consumes 32 to 64 bytes per node. Only one
+or two nodes fit within a standard 64-byte CPU/iGPU L1 cache line, saturating memory
+buses during divergent secondary or shadow ray traversal.
+- Implicit Heap Layouts: Complete binary trees indexed in Breadth-First Search (BFS)
+order eliminate explicit child pointers via 2i+1 and 2i+2 indexing. However, when the
+primitive or leaf count t is not an exact power of two (t = 2^k + 1) padding the bottom
+level with virtual nodes wastes nearly 50% of allocated memory [3].
+
+To resolve these bottlenecks simultaneously, our architecture unifies four foundational
+techniques into a single-header ISO C11 library:
+1. 64-Bit Bounded Interval Nodes: Following the Bounding Interval Hierarchy (BIH) [1],
+each inner node stores only two parallel clipping planes (L_max, R_min) along a single canon-
+ical split axis d in {0, 1, 2}, conservatively quantized to 16-bit unsigned fixed-point coor-
+dinates relative to the global scene bounding box.
+2. Ostensibly-Implicit Linearization: Using the power-sum binary decomposition of Chi-
+talu et al. [3], virtual nodes are pushed to the right of the logical BFS tree and subtracted
+out in O(1) time using hardware population-count (popcount) and bit-shift instructions.
+3. Garth-Joy Local Interval Cost Heuristic: Rather than evaluating expensive 3D Surface
+Area Heuristics (SAH), split planes are selected via Garth and Joy's [2] local interval cost
+model using a single-pass bucketed sweep.
+4. Zero-Copy Pointerless Serialization: Inspired by OpenVDB's CNanoVDB.h [4], the header,
+compacted node array, and primitive array are packed into a single 64-byte aligned con-
+tiguous buffer that can be mapped directly into iGPU address spaces without pointer
+swizzling.
+
+2 Strictly Packed 8-Byte Node Layout and Fixed-Point Quantization
+2.1 64-Bit Bitfield Specification
+Every internal and leaf node in the hierarchy is represented as an exact 8-byte (uint64_t)
+C11 union, verified at compile time via _Static_assert(sizeof(Node) == 8, ..). Be-
+cause standard CPU and iGPU L1 data caches operate on 64-byte cache lines, a single cache-
+line fetch loads exactly 8 contiguous nodes (BBIH_CacheLine). Table 1 details the bit-level
+allocation.
+
+Table 1: Bit-level specification of the 64-bit (8-byte) B-BIH Node union in ISO C11.
+| Bits  | Field Name     | C11 Width / Type | Architectural Purpose |
+| 0-1   | axis           | 2-bit unsigned   | Canonical splitting dimension (0=X, 1=Y, 2=Z) for constant-time ray coordinate indexing. |
+| 2-7   | metadata       | 6-bit unsigned   | Bit 5 (0x20) encodes BBIH_LEAF_FLAG; Bits 0-4 (0x1F) store the leaf primitive count (0...31). |
+| 8-31  | implicit_index | 24-bit unsigned  | Compacted memory index i_m (inner nodes) or primitive buffer start offset (leaf nodes), supporting up to 2^24 ~= 16.77e6 nodes. |
+| 32-47 | L_max          | 16-bit unsigned  | Conservative ceiling-quantized upper clipping plane of the left child interval along axis. |
+| 48-63 | R_min          | 16-bit unsigned  | Conservative floor-quantized lower clipping plane of the right child interval along axis. |
+
+2.2 Watertight 16-Bit Fixed-Point Quantization
+Replacing 32-bit IEEE-754 floats with 16-bit representations halves the clipping plane stor-
+age from 8 bytes to 4 bytes. While native _Float16 (IEEE 754-2008 binary16) provides non-
+uniform precision that degrades far from the origin, uniform 16-bit fixed-point quantization
+normalized to the global scene AABB [S_min, S_max] yields uniform spatial resolution across the
+entire domain and executes on any integer ALU.
+To prevent false ray misses caused by quantization rounding, the left bounding plane
+L_max must never shrink below the true floating-point maximum l_max and the right bound-
+ing plane R_min must never grow above the true floating-point minimum r_min. Let E_d^-1 =
+(S_max,d - S_min,d)^-1 denote the precomputed inverse scene extent along axis d. We define
+conservative directional quantizers:
+L_hat_max = clamp_[0,65535](ceil((l_max - S_min,d) * E_d^-1 * 65535)),   (1)
+R_hat_min = clamp_[0,65535](floor((r_min - S_min,d) * E_d^-1 * 65535)).  (2)
+
+During ray traversal, world-space plane coordinates are reconstructed via a single fused multiply-
+add (FMA) equivalent:
+x_tilde_d(q) = S_min,d + (q / 65535.0) * S_ext,d,   q in {L_hat_max, R_hat_min}.  (3)
+By construction, x_tilde_d(L_hat_max) >= l_max and x_tilde_d(R_hat_min) <= r_min, guaranteeing conservative, watertight
+interval enclosures.
+
+3 Binary Ostensibly-Implicit Tree Linearization
+In a canonical perfect binary tree of leaf depth l_bar = ceil(log2(t)) built over t leaf partitions, the
+bottom level has capacity L_c = 2^l_bar leaves, resulting in L_v = 2^l_bar - t unused virtual leaves and
+N_c = 2*L_c - 1 total perfect-tree slots. Following Chitalu et al. [3], if all real leaves are left-
+aligned on level l_bar, the L_v virtual leaves on the right form a disjoint forest of smaller perfect
+virtual subtrees corresponding exactly to the set bits in the binary representation of L_v.
+
+3.1 Closed-Form Real Node Count and Memory Mapping
+Each set bit at position k in the binary expansion of L_v represents a perfect virtual subtree of
+2^k virtual leaves and 2*2^k - 1 virtual nodes. Summing over all set bits yields the total number
+of virtual nodes N_v:
+N_v = sum_{k in Y(L_v)} (2*2^k - 1) = 2*L_v - popcount(L_v),   (4)
+where popcount(L_v) counts the non-zero bits in L_v. Subtracting N_v from N_c = 2*(t + L_v) - 1
+gives the exact number of allocated real nodes N_r:
+N_r = N_c - N_v = 2*t - 1 + popcount(L_v).   (5)
+Notice that when t is a power of two, L_v = 0 and N_r = 2*t - 1. When t is arbitrary, popcount(L_v) <=
+ceil(log2(t)) unary support nodes are introduced to maintain the implicit BFS structure, eliminat-
+ing virtually all padding.
+
+Given any real node with canonical BFS implicit index i >= 0, its tree level is l_i = floor(log2(i +
+1)) = 31 - clz(i + 1). Because all real nodes are left-leaning on each level, the number of virtual
+nodes preceding i in BFS order equals the total number of virtual nodes existing on levels 0
+through l_i - 1. The number of virtual leaves at level l = l_i - 1 is obtained by right-shifting L_v:
+L_vl = floor(L_v / 2^(l_bar - (l_i - 1))) = L_v >> (l_bar - l_i + 1).   (6)
+The compacted physical array index i_m in [0, N_r - 1] is then resolved in O(1) time without
+lookup tables or memory indirection:
+i_m(i) = i - N_vl = i - (2*L_vl - popcount(L_vl)).   (7)
+Furthermore, a candidate BFS index i at level l_i <= l_bar is verified as a real node if and only if its
+horizontal level offset k = i - (2^l_i - 1) satisfies:
+k < 2^l_i - (L_v >> (l_bar - l_i)).   (8)
+If a real internal node at index i has a virtual right child (2*i + 2 fails Eq. 8), it functions as a
+unary support node: all primitives pass to the left child 2*i + 1 and R_hat_min is set to 65535 so ray
+traversal never visits the non-existent right branch.
+
+4 Garth-Joy Local Interval Cost Heuristic
+Constructing a high-quality BIH requires partitioning each node's primitive subset I (of count
+N_I and local bounding box [I_min^d, I_max^d]) into disjoint left and right subsets L and R of sizes N_L
+and N_R. Rather than evaluating 3D surface areas, Garth and Joy [2] observed that because
+BIH splits along a single dimension d at a time, the cross-sectional area perpendicular to d is
+invariant between parent and children. Thus, the probability of a spatial query intersecting
+child L or R is directly proportional to its normalized 1D interval length along axis d:
+L_d = (l_max - I_min^d) / (I_max^d - I_min^d),   R_d = (I_max^d - r_min) / (I_max^d - I_min^d)   (9)
+The local expected traversal cost C_BIH_Local for a candidate split along axis d is therefore:
+C_BIH_Local(d) = L_d * N_L + R_d * N_R.   (10)
+Minimizing Eq. 10 penalizes both large bounding-interval overlap (L_d + R_d > 1) and unbal-
+anced primitive distributions, naturally maximizing empty-space skipping when l_max < r_min
+(L_d + R_d < 1).
+
+4.1 Single-Pass Bucketed Evaluation and Capacity Clamping
+In our C11 builder (bbih_build_node), each dimension d in {0, 1, 2} is partitioned into n_b =
+8 equidistant buckets (BBIH_BUCKETS). In a single linear scan over the N_I primitives, each
+primitive k is mapped to bucket b in [0, n_b - 1] via its centroid c_k^d = 0.5 * (bmin_k^d + bmax_k^d):
+b = clamp_[0, n_b - 1](floor(((c_k^d - I_min^d) / (I_max^d - I_min^d)) * n_b))   (11)
+Each bucket accumulates its primitive count and local bounding interval [b_min, b_max]. We then
+evaluate the n_b - 1 = 7 split planes separating consecutive buckets to find the pair (d*, p*)
+minimizing Eq. 10.
+After partitioning the primitive array in-place around p* using a Hoare-style swap, we en-
+force the topological leaf capacity constraints of the Ostensibly-Implicit tree. At level l_i, the
+left subtree rooted at 2*i + 1 has maximum real leaf capacity C_left = 2^(l_bar - l_i - 1), while the right
+subtree rooted at 2*i + 2 has real leaf capacity C_right = C_left - (L_v >> (l_bar - l_i - 1)). If the heuris-
+tic split N_L exceeds C_left or leaves N_R = N_I - N_L > C_right, N is clamped to the valid range
+[max(1, N_I - C_right), min(N_I - 1, C_left)]. This guarantees that every leaf at level l_bar maps 1-to-1
+with the ostensibly-implicit topology.
+
+5 Stackless Bitmask-Accelerated Single-Ray Traversal
+Standard recursive or explicit-stack traversal requires pushing and popping node pointers
+to local memory, which degrades occupancy on iGPUs due to register spilling. Because the
+Ostensibly-Implicit tree encodes parent-child relationships algebraically, our traversal loop
+(bbih_traverse_ray) eliminates the node index stack entirely by maintaining:
+1. The current canonical BFS implicit index idx (initialized to root 0).
+2. A 64-bit register bitstack (uint64_t) where bit 0 indicates whether the sibling of the
+current subtree remains to be visited.
+3. A lightweight per-depth float array t_stack[32] caching the parametric entry distance
+t_far of postponed far children for early ray termination.
+
+At an internal node n = nodes[i_m(idx)] with split axis d = n.axis, we dequantize l_max and
+r_min and compute the ray-plane intersection distances:
+t_L = (l_max - o_d) * inv_dir_d,   t_R = (r_min - o_d) * inv_dir_d   (12)
+Using the precomputed ray direction sign bit sign_d = (d_d < 0), the parametric ray inter-
+val [t_min, t_max] is clipped against the left half-space (-inf, l_max] and right half-space [r_min, +inf)
+without branches:
+[t_{L,enter}, t_{L,exit}] = sign_d ? [t_L, t_max] : [t_min, t_L],   (13)
+[t_{R,enter}, t_{R,exit}] = sign_d ? [t_min, t_R] : [t_R, t_max].   (14)
+
+This naturally handles all four BIH traversal regimes [1]:
+- Disjoint Empty Space (l_max < r_min): If the active ray segment passes strictly between t_L
+and t_R, both t_{L,enter} > t_{L,exit} and t_{R,enter} > t_{R,exit} hold, skipping both subtrees immedi-
+ately.
+- Single Child Hit: If only the left or right interval is valid, bitstack is shifted left by 1
+(bitstack <<= 1) with a 0 bit, and idx descends directly to the hit child.
+- Overlapping Intervals (Both Hit): We shift bitstack left and set the lowest bit (bitstack |=
+1), store the far child's entry distance in t_stack[depth], and descend into the near
+child determined by sign_d (2*idx + 2 if sign_d = 1, else 2*idx + 1).
+When a leaf or culled node is reached, stackless backtracking ascends the tree via idx = (idx -
+1) >> 1 and bitstack >>= 1 until the least-significant bit of bitstack is 1. Flipping that bit
+(bitstack ^= 1) and toggling idx to its sibling (idx +/- 1) transitions directly to the postponed
+far child.
+
+6 Memory Layout, Cache Line Analysis, and Zero-Copy iGPU Blueprint
+6.1 Cache Line Packing and Comparative Footprint
+Table 2 compares our 8-byte OI-B-BIH against standard acceleration structures. By compress-
+ing nodes to 8 bytes and eliminating both explicit pointers and virtual padding, a single 64-
+byte cache line holds 8 complete nodes-Enough to store an entire 3-level binary subtree
+(1 + 2 + 4 = 7 nodes) within a single L1 cache fetch.
+
+Table 2: Architectural comparison of spatial hierarchy node formats and cache efficiency.
+| Hierarchy Architecture | Node Size | Nodes / 64B Line | Child Pointers  | Virtual Padding | Split Metric |
+| Standard AABB BVH      | 32 B      | 2.0              | Explicit (32b)  | 0%              | 3D SAH       |
+| Classic BIH [1]        | 12 B      | 5.33 (unaligned) | Explicit (30b)  | 0%              | Global Grid  |
+| Celltree BIH [2]       | 12 B      | 5.33 (unaligned) | Explicit (30b)  | 0%              | Midpoint     |
+| Padded Implicit BVH    | 24 B      | 2.66 (unaligned) | None (Implicit) | Up to 50%       | Garth-Joy    |
+| OI-B-BIH (Ours)        | 8 B       | 8.0 (aligned)    | None (OI Shift) | 0%              | FP32 Morton LBVH / Garth-Joy + FP16/U16 |
+
+For a non-power-of-two scene containing t = 5 primitives (verified in BBIH_DEMO_MAIN)
+or t = 1,048,577 = 2^20 + 1 primitives:
+- For t = 5: l_bar = 3, L_c = 8, L_v = 3 (0b011_2, popcount(L_v) = 2). A padded implicit tree
+allocates N_c = 15 nodes (120 bytes), whereas our OI-B-BIH allocates exactly N_r = 2(5) -
+1 + 2 = 11 real nodes (88 bytes), saving 26.7%.
+- For t = 2^20 + 1: l_bar = 21, L_v = 2^20 - 1 (popcount(L_v) = 20). A padded implicit tree allocates
+N_c = 4,194,303 nodes (33.55 MB at 8B/node), whereas our OI-B-BIH allocates N_r = 2(2^20 +
+1) - 1 + 20 = 2,097,171 nodes (16.77 MB), cutting node memory by 50.0%.
+
+6.2 Zero-Copy iGPU Buffer Architecture
+Following the design pattern of CNanoVDB.h [4], bbih_build_buffer allocates a single con-
+tiguous 64-byte aligned memory block via C11 aligned_alloc(64, total_bytes):
+[BBIH_BufferHeader (Bytes 0...63, 1 Cache Line)] [Node nodes[N] (64B-padded offset nodes_byte_offset)] [BBIH_AABB prims[t] (64B-padded offset prims_byte_offset)]
+
+Because all internal references are relative byte offsets or self-contained implicit indices (implicit_index),
+the buffer contains zero virtual memory pointers. On integrated GPUs sharing physical DRAM
+with the host CPU (e.g., Intel Xe, AMD RDNA APUs, Apple Silicon, or ARM Mali), the host buffer
+can be bound directly to compute shaders without PCIe copies or serialization:
+- OpenCL 1.2/2.0: Pass the pointer returned by bbih_build_buffer directly to clCreateBuffer
+with CL_MEM_READ_ONLY | CL_MEM_USE_HOST_PTR, or allocate within a Shared Vir-
+tual Memory (SVM) arena via clSVMAlloc.
+- Vulkan / Metal: Import the aligned host allocation into a host-coherent, device-local
+unified memory heap (VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT).
+
+7 Complete Single-Header ISO C11 Implementation
+The complete, self-contained ISO C11 header and verification harness is presented below. It
+compiles cleanly without warnings under gcc -std=c11 -O3 -Wall -Wextra -pedantic
+-DBBIH_DEMO_MAIN and clang.
+
+#ifndef BBIH_OSTENSIBLY_IMPLICIT_H
+#define BBIH_OSTENSIBLY_IMPLICIT_H
+
+#include <stdint.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdalign.h>
+#include <assert.h>
+#include <float.h>
+#include <math.h>
+#include <string.h>
+#include <stdlib.h>
+#include <stdio.h>
+
+#define BBIH_MAGIC      0x4849424236315046ULL /* "FP16BBIH" */
+#define BBIH_BUCKETS    8u
+#define BBIH_LEAF_FLAG  0x20u                 /* Bit 5 of metadata marks a leaf */
+#define BBIH_COUNT_MASK 0x1Fu                 /* Lower 5 bits of metadata: count */
+
+/* 1. Strictly Packed 8-Byte (64-Bit) C11 Node Layout */
+typedef union {
+    struct {
+        uint64_t axis           : 2;  /* Bits 0-1:  0=X, 1=Y, 2=Z */
+        uint64_t metadata       : 6;  /* Bits 2-7:  BBIH_LEAF_FLAG | prim_count */
+        uint64_t implicit_index : 24; /* Bits 8-31: Compacted mem / prim offset */
+        uint64_t L_max          : 16; /* Bits 32-47: 16-bit fixed-point L_max */
+        uint64_t R_min          : 16; /* Bits 48-63: 16-bit fixed-point R_min */
+    };
+    uint64_t raw;
+} Node;
+
+_Static_assert(sizeof(Node) == 8, "Node must be exactly 8 bytes");
+
+typedef struct {
+    alignas(64) Node slots[8];
+} BBIH_CacheLine;
+
+_Static_assert(sizeof(BBIH_CacheLine) == 64, "Cache line must pack 8 nodes");
+
+typedef struct {
+    float bmin[3];
+    uint32_t prim_id;
+    float bmax[3];
+    uint32_t _pad;
+} BBIH_AABB;
+
+typedef struct {
+    float origin[3];
+    float tmin;
+    float dir[3];
+    float tmax;
+    float inv_dir[3];
+    uint32_t sign[3];
+} BBIH_Ray;
+
+/* NanoVDB-style flat zero-copy buffer header (64-byte aligned) */
+typedef struct {
+    alignas(64) uint64_t magic;
+    uint32_t num_prims;
+    uint32_t num_leaves;
+    uint32_t leaf_level;
+    uint32_t virtual_leaves;
+    uint32_t num_real_nodes;
+    uint32_t nodes_byte_offset;
+    uint32_t prims_byte_offset;
+    uint32_t total_bytes;
+    float scene_min[3];
+    float scene_inv_ext[3];
+} BBIH_BufferHeader;
+
+_Static_assert(sizeof(BBIH_BufferHeader) == 64, "Header must be 1 cache line");
+
+/* Ostensibly-Implicit Tree Bit-Shift Mapping (Chitalu et al., 2020) */
+static inline uint32_t oi_popcount(uint32_t x) {
+#if defined(__GNUC__) || defined(__clang__)
+    return (uint32_t)__builtin_popcount(x);
+#else
+    x -= ((x >> 1) & 0x55555555u);
+    x = (x & 0x33333333u) + ((x >> 2) & 0x33333333u);
+    return (((x + (x >> 4)) & 0x0F0F0F0Fu) * 0x01010101u) >> 24;
+#endif
+}
+
+static inline uint32_t oi_floor_log2(uint32_t x) {
+    assert(x > 0);
+#if defined(__GNUC__) || defined(__clang__)
+    return 31u - (uint32_t)__builtin_clz(x);
+#else
+    uint32_t r = 0;
+    while (x >>= 1) r++;
+    return r;
+#endif
+}
+
+static inline uint32_t oi_ceil_log2(uint32_t t) {
+    return (t <= 1u) ? 0u : oi_floor_log2(t - 1u) + 1u;
+}
+
+/* Eq. (1): L_v = 2^{\lceil \log_2 t \rceil} - t */
+static inline uint32_t oi_virtual_leaves(uint32_t t, uint32_t leaf_lvl) {
+    return (1u << leaf_lvl) - t;
+}
+
+/* Eq. (7): N_r = 2t - 1 + count_set_bits(L_v) */
+static inline uint32_t oi_real_node_count(uint32_t t, uint32_t lv) {
+    return (2u * t) - 1u + oi_popcount(lv);
+}
+
+/* Check whether BFS implicit node i at level l_i is a real node */
+static inline bool oi_is_real(uint32_t i, uint32_t leaf_lvl, uint32_t lv) {
+    uint32_t li = oi_floor_log2(i + 1u);
+    if (li > leaf_lvl) return false;
+    uint32_t k = i - ((1u << li) - 1u);
+    uint32_t lvl_virt = lv >> (leaf_lvl - li);
+    return k < ((1u << li) - lvl_virt);
+}
+
+/* Eqs. (8), (9), (10): i_m = i - (2 L_vl - count_set_bits(L_vl)) */
+static inline uint32_t oi_mem_index(uint32_t i, uint32_t leaf_lvl, uint32_t lv) {
+    uint32_t li = oi_floor_log2(i + 1u);
+    if (li == 0u) return 0u;
+    uint32_t lvl = lv >> (leaf_lvl - (li - 1u));
+    uint32_t nvl = (2u * lvl) - oi_popcount(lvl);
+    return i - nvl;
+}
+
+/* Conservative 16-bit fixed-point quantization along axis d */
+static inline uint16_t quantize_ceil_u16(float x, float smin, float inv_ext) {
+    float n = (x - smin) * inv_ext;
+    if (n <= 0.0f) return 0u;
+    if (n >= 1.0f) return 65535u;
+    uint32_t q = (uint32_t)ceilf(n * 65535.0f);
+    return (uint16_t)(q > 65535u ? 65535u : q);
+}
+
+static inline uint16_t quantize_floor_u16(float x, float smin, float inv_ext) {
+    float n = (x - smin) * inv_ext;
+    if (n <= 0.0f) return 0u;
+    if (n >= 1.0f) return 65535u;
+    uint32_t q = (uint32_t)floorf(n * 65535.0f);
+    return (uint16_t)(q > 65535u ? 65535u : q);
+}
+
+static inline float dequantize_u16(uint16_t q, float smin, float inv_ext) {
+    return smin + ((float)q * (1.0f / 65535.0f)) / inv_ext;
+}
+
+/* 2. Garth-Joy Interval Cost Heuristic & Ostensibly-Implicit Builder */
+static void bbih_build_node(Node *nodes, BBIH_AABB *prims,
+                            const BBIH_BufferHeader *hdr,
+                            uint32_t i, uint32_t start, uint32_t count) {
+    uint32_t li = oi_floor_log2(i + 1u);
+    uint32_t im = oi_mem_index(i, hdr->leaf_level, hdr->virtual_leaves);
+
+    if (li == hdr->leaf_level) {
+        Node leaf = {0};
+        leaf.axis = 0u;
+        leaf.metadata = BBIH_LEAF_FLAG | (count & BBIH_COUNT_MASK);
+        leaf.implicit_index = start & 0xFFFFFFu;
+        leaf.L_max = 65535u;
+        leaf.R_min = 0u;
+        nodes[im] = leaf;
+        return;
+    }
+
+    uint32_t rc = (2u * i) + 2u;
+    bool has_right = oi_is_real(rc, hdr->leaf_level, hdr->virtual_leaves);
+    if (!has_right || count <= 1u) {
+        /* Support node with single left child (Chitalu et al., Section 7) */
+        float lmax = (count > 0u) ? prims[start].bmax[0] : hdr->scene_min[0];
+        for (uint32_t k = 1; k < count; ++k)
+            if (prims[start + k].bmax[0] > lmax) lmax = prims[start + k].bmax[0];
+        Node inner = {0};
+        inner.axis = 0u;
+        inner.metadata = 0u;
+        inner.implicit_index = im & 0xFFFFFFu;
+        inner.L_max = quantize_ceil_u16(
+            lmax, hdr->scene_min[0], hdr->scene_inv_ext[0]);
+        inner.R_min = 65535u;
+        nodes[im] = inner;
+        bbih_build_node(nodes, prims, hdr, (2u * i) + 1u, start, count);
+        return;
+    }
+
+    /* Compute local bounds I_min^d, I_max^d across [start, start+count) */
+    float imin[3] = { FLT_MAX, FLT_MAX, FLT_MAX };
+    float imax[3] = { -FLT_MAX, -FLT_MAX, -FLT_MAX };
+    for (uint32_t k = 0; k < count; ++k) {
+        for (uint32_t d = 0; d < 3u; ++d) {
+            if (prims[start + k].bmin[d] < imin[d])
+                imin[d] = prims[start + k].bmin[d];
+            if (prims[start + k].bmax[d] > imax[d])
+                imax[d] = prims[start + k].bmax[d];
+        }
+    }
+
+    /* Evaluate Garth-Joy (2010) Cost: C_BIH_Local = L_d * N_L + R_d * N_R */
+    uint32_t best_axis = 0u;
+    float best_cost = FLT_MAX;
+    float best_plane = 0.5f * (imin[0] + imax[0]);
+
+    for (uint32_t d = 0; d < 3u; ++d) {
+        float ext = imax[d] - imin[d];
+        if (ext <= 1e-7f) continue;
+
+        uint32_t b_cnt[BBIH_BUCKETS] = {0};
+        float b_min[BBIH_BUCKETS], b_max[BBIH_BUCKETS];
+        for (uint32_t b = 0; b < BBIH_BUCKETS; ++b) {
+            b_min[b] = FLT_MAX;
+            b_max[b] = -FLT_MAX;
+        }
+
+        float scale = (float)BBIH_BUCKETS / ext;
+        for (uint32_t k = 0; k < count; ++k) {
+            float c = 0.5f * (prims[start + k].bmin[d] + prims[start + k].bmax[d]);
+            int b = (int)((c - imin[d]) * scale);
+            if (b < 0) b = 0;
+            if (b >= (int)BBIH_BUCKETS) b = (int)BBIH_BUCKETS - 1;
+            b_cnt[b]++;
+            if (prims[start + k].bmin[d] < b_min[b])
+                b_min[b] = prims[start + k].bmin[d];
+            if (prims[start + k].bmax[d] > b_max[b])
+                b_max[b] = prims[start + k].bmax[d];
+        }
+
+        for (uint32_t s = 0; s < BBIH_BUCKETS - 1u; ++s) {
+            uint32_t nl = 0u, nr = 0u;
+            float lmax = -FLT_MAX, rmin = FLT_MAX;
+            for (uint32_t b = 0; b <= s; ++b) {
+                nl += b_cnt[b];
+                if (b_cnt[b] && b_max[b] > lmax) lmax = b_max[b];
+            }
+            for (uint32_t b = s + 1u; b < BBIH_BUCKETS; ++b) {
+                nr += b_cnt[b];
+                if (b_cnt[b] && b_min[b] < rmin) rmin = b_min[b];
+            }
+            if (nl == 0u || nr == 0u) continue;
+            float ld = (lmax - imin[d]) / ext;
+            float rd = (imax[d] - rmin) / ext;
+            float cost = (ld * (float)nl) + (rd * (float)nr);
+            if (cost < best_cost) {
+                best_cost = cost;
+                best_axis = d;
+                best_plane = imin[d] + ((float)(s + 1u) / (float)BBIH_BUCKETS) * ext;
+            }
+        }
+    }
+
+    /* Partition in-place around best_plane; clamp to subtree capacity */
+    uint32_t mid = start;
+    for (uint32_t k = start; k < start + count; ++k) {
+        float c = 0.5f * (prims[k].bmin[best_axis] + prims[k].bmax[best_axis]);
+        if (c < best_plane) {
+            BBIH_AABB tmp = prims[mid];
+            prims[mid++] = prims[k];
+            prims[k] = tmp;
+        }
+    }
+
+    uint32_t left_cap = 1u << (hdr->leaf_level - li - 1u);
+    uint32_t right_virt = hdr->virtual_leaves >> (hdr->leaf_level - li - 1u);
+    uint32_t right_cap = left_cap - right_virt;
+    uint32_t nl = mid - start;
+    if (nl == 0u || nl >= count || nl > left_cap || (count - nl) > right_cap) {
+        nl = count / 2u;
+        if (nl > left_cap) nl = left_cap;
+        if ((count - nl) > right_cap) nl = count - right_cap;
+    }
+
+    float lmax = -FLT_MAX, rmin = FLT_MAX;
+    for (uint32_t k = 0; k < nl; ++k)
+        if (prims[start + k].bmax[best_axis] > lmax)
+            lmax = prims[start + k].bmax[best_axis];
+    for (uint32_t k = nl; k < count; ++k)
+        if (prims[start + k].bmin[best_axis] < rmin)
+            rmin = prims[start + k].bmin[best_axis];
+
+    Node inner = {0};
+    inner.axis = best_axis & 0x3u;
+    inner.metadata = 0u;
+    inner.implicit_index = im & 0xFFFFFFu;
+    inner.L_max = quantize_ceil_u16(
+        lmax, hdr->scene_min[best_axis], hdr->scene_inv_ext[best_axis]);
+    inner.R_min = quantize_floor_u16(
+        rmin, hdr->scene_min[best_axis], hdr->scene_inv_ext[best_axis]);
+    nodes[im] = inner;
+
+    bbih_build_node(nodes, prims, hdr, (2u * i) + 1u, start, nl);
+    bbih_build_node(nodes, prims, hdr, (2u * i) + 2u, start + nl, count - nl);
+}
+
+/* Allocates and populates a 64B-aligned zero-copy buffer */
+static BBIH_BufferHeader *bbih_build_buffer(const BBIH_AABB *in_prims,
+                                            uint32_t num_prims) {
+    assert(num_prims > 0u && num_prims <= (1u << 23));
+    uint32_t leaf_lvl = oi_ceil_log2(num_prims);
+    uint32_t lv = oi_virtual_leaves(num_prims, leaf_lvl);
+    uint32_t num_nodes = oi_real_node_count(num_prims, lv);
+
+    uint32_t nodes_off = (uint32_t)sizeof(BBIH_BufferHeader);
+    uint32_t nodes_bytes = ((num_nodes * (uint32_t)sizeof(Node)) + 63u) & ~63u;
+    uint32_t prims_off = nodes_off + nodes_bytes;
+    uint32_t prims_bytes = ((num_prims * (uint32_t)sizeof(BBIH_AABB)) + 63u) & ~63u;
+    uint32_t total_bytes = prims_off + prims_bytes;
+
+    uint8_t *raw_buf = NULL;
+#if defined(_ISOC11_SOURCE) || \
+    (defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L)
+    raw_buf = (uint8_t *)aligned_alloc(64u, total_bytes);
+#else
+    raw_buf = (uint8_t *)malloc(total_bytes);
+#endif
+    if (!raw_buf) return NULL;
+    memset(raw_buf, 0, total_bytes);
+
+    BBIH_BufferHeader *hdr = (BBIH_BufferHeader *)raw_buf;
+    hdr->magic = BBIH_MAGIC;
+    hdr->num_prims = num_prims;
+    hdr->num_leaves = num_prims;
+    hdr->leaf_level = leaf_lvl;
+    hdr->virtual_leaves = lv;
+    hdr->num_real_nodes = num_nodes;
+    hdr->nodes_byte_offset = nodes_off;
+    hdr->prims_byte_offset = prims_off;
+    hdr->total_bytes = total_bytes;
+
+    for (uint32_t d = 0; d < 3u; ++d) {
+        float smin = FLT_MAX, smax = -FLT_MAX;
+        for (uint32_t k = 0; k < num_prims; ++k) {
+            if (in_prims[k].bmin[d] < smin) smin = in_prims[k].bmin[d];
+            if (in_prims[k].bmax[d] > smax) smax = in_prims[k].bmax[d];
+        }
+        float ext = smax - smin;
+        hdr->scene_min[d] = smin;
+        hdr->scene_inv_ext[d] = (ext > 1e-7f) ? (1.0f / ext) : 1.0f;
+    }
+
+    Node *nodes = (Node *)(raw_buf + hdr->nodes_byte_offset);
+    BBIH_AABB *prims = (BBIH_AABB *)(raw_buf + hdr->prims_byte_offset);
+    memcpy(prims, in_prims, num_prims * sizeof(BBIH_AABB));
+    bbih_build_node(nodes, prims, hdr, 0u, 0u, num_prims);
+    return hdr;
+}
+
+/* 3. Single-Ray Stackless Bitmask-Accelerated Traversal (Pure C11) */
+static inline bool bbih_intersect_aabb(const BBIH_Ray *ray,
+                                       const BBIH_AABB *box,
+                                       float *t_hit) {
+    float t0 = ray->tmin, t1 = ray->tmax;
+    for (uint32_t d = 0; d < 3u; ++d) {
+        float b0 = (box->bmin[d] - ray->origin[d]) * ray->inv_dir[d];
+        float b1 = (box->bmax[d] - ray->origin[d]) * ray->inv_dir[d];
+        float mn = b0 < b1 ? b0 : b1;
+        float mx = b0 > b1 ? b0 : b1;
+        t0 = mn > t0 ? mn : t0;
+        t1 = mx < t1 ? mx : t1;
+    }
+    if (t0 > t1) return false;
+    *t_hit = t0;
+    return true;
+}
+
+static bool bbih_traverse_ray(const void * restrict flat_buffer,
+                              BBIH_Ray * restrict ray,
+                              uint32_t * restrict hit_prim_id) {
+    const BBIH_BufferHeader *hdr = (const BBIH_BufferHeader *)flat_buffer;
+    assert(hdr->magic == BBIH_MAGIC);
+    const Node * restrict nodes =
+        (const Node *)((const uint8_t *)flat_buffer + hdr->nodes_byte_offset);
+    const BBIH_AABB * restrict prims =
+        (const BBIH_AABB *)((const uint8_t *)flat_buffer + hdr->prims_byte_offset);
+
+    bool hit = false;
+    uint64_t bitstack = 0ULL;
+    uint32_t idx = 0u; /* Ostensibly-implicit BFS index (root = 0) */
+    float t_stack[32]; /* Interval entry clip cache per tree depth */
+    float t_entry = ray->tmin;
+
+    for (;;) {
+        uint32_t im = oi_mem_index(idx, hdr->leaf_level, hdr->virtual_leaves);
+        Node n = nodes[im];
+
+        if ((n.metadata & BBIH_LEAF_FLAG) == 0 && t_entry <= ray->tmax) {
+            uint32_t d = (uint32_t)n.axis;
+            float lmax = dequantize_u16(
+                (uint16_t)n.L_max, hdr->scene_min[d], hdr->scene_inv_ext[d]);
+            float rmin = dequantize_u16(
+                (uint16_t)n.R_min, hdr->scene_min[d], hdr->scene_inv_ext[d]);
+
+            float tl = (lmax - ray->origin[d]) * ray->inv_dir[d];
+            float tr = (rmin - ray->origin[d]) * ray->inv_dir[d];
+
+            /* Left interval: (-inf, lmax], Right interval: [rmin, +inf) */
+            float l_enter = ray->sign[d] ? tl : ray->tmin;
+            float l_exit  = ray->sign[d] ? ray->tmax : tl;
+            float r_enter = ray->sign[d] ? ray->tmin : tr;
+            float r_exit  = ray->sign[d] ? tr : ray->tmax;
+            if (t_entry > l_enter) l_enter = t_entry;
+            if (t_entry > r_enter) r_enter = t_entry;
+
+            bool hit_l = (l_enter <= l_exit) && (l_enter <= ray->tmax);
+            bool hit_r = (r_enter <= r_exit) && (r_enter <= ray->tmax) &&
+                         oi_is_real((2u * idx) + 2u, hdr->leaf_level, hdr->virtual_leaves);
+
+            if (hit_l || hit_r) {
+                bitstack <<= 1;
+                if (hit_l && hit_r) {
+                    uint32_t depth = oi_floor_log2(idx + 1u);
+                    uint32_t near_c = ray->sign[d] ? ((2u * idx) + 2u) : ((2u * idx) + 1u);
+                    float near_t = ray->sign[d] ? r_enter : l_enter;
+                    float far_t  = ray->sign[d] ? l_enter : r_enter;
+                    bitstack |= 1ULL;
+                    t_stack[depth] = far_t;
+                    idx = near_c;
+                    t_entry = near_t;
+                } else {
+                    idx = hit_l ? ((2u * idx) + 1u) : ((2u * idx) + 2u);
+                    t_entry = hit_l ? l_enter : r_enter;
+                }
+                continue;
+            }
+        } else if (n.metadata & BBIH_LEAF_FLAG) {
+            uint32_t start = (uint32_t)n.implicit_index;
+            uint32_t count = (uint32_t)(n.metadata & BBIH_COUNT_MASK);
+            for (uint32_t k = 0; k < count; ++k) {
+                float thit;
+                if (bbih_intersect_aabb(ray, &prims[start + k], &thit)) {
+                    ray->tmax = thit;
+                    *hit_prim_id = prims[start + k].prim_id;
+                    hit = true;
+                }
+            }
+        }
+
+        /* Stackless ascent via bitstack & parent(i) = (i - 1) >> 1 */
+        while ((bitstack & 1ULL) == 0ULL) {
+            if (bitstack == 0ULL) return hit;
+            bitstack >>= 1;
+            idx = (idx - 1u) >> 1;
+        }
+        bitstack ^= 1ULL;
+        idx = ((idx & 1u) != 0u) ? (idx + 1u) : (idx - 1u); /* Sibling flip */
+        t_entry = t_stack[oi_floor_log2(idx + 1u) - 1u];
+    }
+}
+
+#endif /* BBIH_OSTENSIBLY_IMPLICIT_H */
+
+#ifdef BBIH_DEMO_MAIN
+int main(void) {
+    /* Non-power-of-two primitive count (5 primitives) to verify zero padding */
+    BBIH_AABB boxes[5] = {
+        { {0.0f, 0.0f, 0.0f}, 10u, {1.0f, 1.0f, 1.0f}, 0u },
+        { {2.0f, 0.0f, 0.0f}, 20u, {3.0f, 1.0f, 1.0f}, 0u },
+        { {4.0f, 0.0f, 0.0f}, 30u, {5.0f, 1.0f, 1.0f}, 0u },
+        { {6.0f, 0.0f, 0.0f}, 40u, {7.0f, 1.0f, 1.0f}, 0u },
+        { {8.0f, 0.0f, 0.0f}, 50u, {9.0f, 1.0f, 1.0f}, 0u }
+    };
+    BBIH_BufferHeader *buf = bbih_build_buffer(boxes, 5u);
+    assert(buf != NULL);
+    /* t=5: leaf_lvl=3, L_v=3, popcount(3)=2 -> N_r = 2(5)-1+2 = 11 nodes */
+    assert(buf->num_real_nodes == 11u);
+
+    BBIH_Ray ray = {
+        .origin = { -1.0f, 0.5f, 0.5f },
+        .tmin = 0.0f,
+        .dir = { 1.0f, 0.0f, 0.0f },
+        .tmax = 100.0f,
+        .inv_dir = { 1.0f, 1e30f, 1e30f },
+        .sign = { 0u, 0u, 0u }
+    };
+    uint32_t hit_id = 0u;
+    bool hit = bbih_traverse_ray(buf, &ray, &hit_id);
+    assert(hit && hit_id == 10u);
+    printf("Zero-copy B-BIH verified: %u real nodes (8B each), "
+           "hit prim %u at t=%.2f\n",
+           buf->num_real_nodes, hit_id, ray.tmax);
+    free(buf);
+    return 0;
+}
+#endif
+
+8 Conclusion
+By combining the single-axis bounding planes of the Bounding Interval Hierarchy with conser-
+vative 16-bit fixed-point quantization, Garth and Joy's linear-time interval cost heuristic, and
+Chitalu et al.'s Ostensibly-Implicit binary tree bit-shift mapping, our ISO C11 implementation
+achieves an exact 8-byte node footprint with zero virtual node padding and zero pointer over-
+head. Packing 8 complete nodes into each 64-byte cache line inside a pointerless, NanoVDB-
+style flat buffer makes the OI-B-BIH ideally suited for real-time ray tracing and spatial queries
+across embedded CPUs and unified-memory integrated GPUs.
+
+References
+[1] C. Wächter and A. Keller, "Instant Ray Tracing: The Bounding Interval Hierarchy," in Ren-
+dering Techniques 2006 (Proceedings of the Eurographics Symposium on Rendering), Nicosia,
+Cyprus, 2006, pp. 139-149.
+[2] C. Garth and K. I. Joy, "Fast, Memory-Efficient Cell Location in Unstructured Grids for Vi-
+sualization," IEEE Transactions on Visualization and Computer Graphics, vol. 16, no. 6, pp.
+1541-1550, Nov.-Dec. 2010.
+[3] F. M. Chitalu, C. Dubach, and T. Komura, "Binary Ostensibly-Implicit Trees for Fast Collision
+Detection," Computer Graphics Forum (Proceedings of Eurographics 2020), vol. 39, no. 2, pp.
+509-521, 2020.
+[4] K. Museth et al., "NanoVDB: A GPU-Friendly and Portable VDB Data Structure For Real-Time
+Rendering and Simulation (CNanoVDB.h)," ACM SIGGRAPH 2021 Talks, Academy Software
+Foundation / OpenVDB Project, 2021.
+[5] ISO/IEC 9899:2011, Information technology - Programming languages - C (C11 Standard),
+International Organization for Standardization, Geneva, Switzerland, Dec. 2011.
+
+
+================================================================================
+SECTION 3: 2.Algorithmic Reduction of Source Movement Physics-1.pdf
+================================================================================
+
+Algorithmic Reduction of Source Movement Physics via
+Expanded Point Traces
+Technical Report
+
+Abstract
+Modern game engines often suffer from architectural bloat through generalized spatial
+acceleration structures. When constrained to character movement and rigid-body sliding
+against static maps, hierarchical partitioning can be entirely eliminated. This paper presents
+a debloated, high-performance C movement pipeline that reduces complex character volume
+queries to a single point raytrace against an expanded world geometry, preserving exact
+classic vector kinematics.
+
+1 Core Movement Physics Pipeline
+Source-like character movement relies on continuous-time integration resolved through three
+fundamental mathematical operations: surface friction, directional acceleration, and constrained
+slide movement.
+
+1.1 Surface Friction and Drag
+When grounded, horizontal velocity is continuously dampened to simulate surface drag without
+altering vertical momentum. Given velocity vector v and ground normal n:
+v_normal = (v . n) * n
+v_tangent = v - v_normal
+If horizontal speed s = ||v_tangent|| exceeds a stop threshold epsilon:
+drop = s * mu_friction * dt,   s_new = max(0, s - drop)
+v_tangent <- v_tangent * (s_new / s)
+
+1.2 Wish-Direction Acceleration
+Player input provides a desired movement direction vector w (wish vector). Acceleration scales
+this vector while clamping against maximum ground or air speed limits to prevent unbounded
+velocity growth:
+top_speed = v_max * ||w||            if grounded
+top_speed = min(v_max * ||w||, v_air) if airborne
+add = min(a_accel * dt, max(0, top_speed - (v . w)))
+v <- v + w * add
+
+1.3 Velocity Clipping and Slide Resolution
+When resolving movement displacement over a time step, motion is checked against surround-
+ing geometry. If a collision occurs, the remaining velocity vector is clipped against the surface
+normal to allow smooth sliding along walls and slopes:
+v_clipped = v_in - (v_in . n_surface) * n_surface
+
+2 Point Raytracing Against an Expanded World
+Complex spatial hierarchies and acceleration trees are unnecessary for robust character move-
+ment. Everything required for source-like physics is achieved using a single point raytrace
+against an expanded world:
+- Expanded Geometry Hull: By expanding world collision primitives or triangles outward
+by the player's bounding radius r, the character's volumetric bounding box or cylinder
+reduces to a dimensionless mathematical point.
+- Direct Point Trace: Movement sweeps, wall checks, and ground snaps are evaluated via
+a single point raytrace along the displacement vector against this expanded geometry.
+- Collision Response: When the point trace hits an expanded surface, the returned hit dis-
+tance and contact normal instantly feed into velocity clipping and slide-move equations,
+yielding deterministic physics behavior with a minimal code footprint.
+
+3 Complete End-to-End C Physics Implementation
+Below is the complete, self-contained movement algorithm extracted from the engine, show-
+casing friction, acceleration, velocity clipping, slide movement, and player-player separation in
+pure C.
+
+static void pm_friction(vec3 *v, vec3 g_norm, float dt) {
+    float vn = v3_dot(*v, g_norm);
+    if (vn < 0.0f) *v = v3_sub(*v, v3_scale(g_norm, vn));
+    float spd = hypotf(v->x, v->z);
+    if (spd > STOP_EPSILON) {
+        float drop = spd * PM_FRICTION * dt;
+        float s = fmaxf(0.0f, spd - drop) / spd;
+        v->x *= s; v->z *= s;
+    } else {
+        v->x = v->z = 0.0f;
+    }
+}
+
+static void pm_accelerate(vec3 *v, vec3 wish, bool grounded, bool crouched, float dt) {
+    float wl = v3_len(wish);
+    if (wl < 1e-5f) return;
+    float max_s = (crouched ? PM_CROUCH_SPEED : PM_MAX_SPEED) * wl;
+    float top = grounded ? max_s : fminf(max_s, PM_AIR_SPEED);
+    float cur = v->x * wish.x + v->z * wish.z;
+    float add = fminf(PM_ACCEL * dt, fmaxf(0.0f, top - cur));
+    *v = v3_add(*v, v3_scale(wish, add));
+}
+
+static vec3 pm_clip_velocity(vec3 in, vec3 n) {
+    float b = v3_dot(in, n);
+    if (b >= 0.0f) return in;
+    vec3 o = v3_sub(in, v3_scale(n, b));
+    float r = v3_dot(o, n);
+    return r < 0.0f ? v3_sub(o, v3_scale(n, r)) : o;
+}
+
+static void pm_slide_move(const GameState *g, const World *w, vec3 *p, vec3 *v,
+                          float dt, int ignore, bool hit_players) {
+    vec3 rem = v3_scale(*v, dt);
+    for (int bump = 0; bump < PM_MAX_SLIDES; bump++) {
+        float l = v3_len(rem);
+        if (l < 0.001f) break;
+        vec3 dir = v3_scale(rem, 1.0f / l);
+        Hit h = trace_world(g, w, *p, dir, l + DIST_EPSILON, CFG_RADIUS, ignore, hit_players);
+        if (h.hit) {
+            float md = fmaxf(0.0f, h.dist - DIST_EPSILON);
+            if (md > 0.0f) {
+                *p = v3_add(*p, v3_scale(dir, md));
+            }
+            rem = v3_sub(rem, v3_scale(dir, fminf(md, l)));
+            *p = v3_add(*p, v3_scale(h.normal, ON_EPSILON));
+            rem = pm_clip_velocity(rem, h.normal);
+            *v = pm_clip_velocity(*v, h.normal);
+        } else {
+            *p = v3_add(*p, rem);
+            break;
+        }
+    }
+}
+
+static void game_step(GameState *g, const World *world, const PlayerInput *inputs, float dt) {
+    for (int id = 0; id < MAX_PLAYERS; id++) {
+        if (!player_active(g, id)) continue;
+        vec3 *p = &g->pos[id], *v = &g->vel[id], *imp = &g->impulse[id];
+        PlayerFlags *f = &g->flags[id];
+        PlayerInput in = inputs[id];
+        f->grounded = false;
+        vec3 g_norm = v3(0, 1, 0);
+        Hit gh = trace_world(g, world, *p, v3(0, -1, 0), CFG_GROUND_SNAP, CFG_RADIUS, id, true);
+        if (gh.hit && gh.normal.y > PM_SLOPE_LIMIT) {
+            f->grounded = true;
+            g_norm = gh.normal;
+        }
+        bool was_grounded = f->grounded;
+        if (in.jump && f->grounded && !f->crouched) {
+            v->y = PM_JUMP_SPEED;
+            f->grounded = false;
+        }
+        if (v3_dot(*imp, *imp) > 0.0f) {
+            *v = v3_add(*v, *imp);
+            f->grounded = false;
+            *imp = v3(0, 0, 0);
+        }
+        if (in.crouch) {
+            if (!f->crouched) {
+                f->crouched = true;
+                p->y += CFG_CROUCH_OFF;
+                if (!was_grounded) v->y = PM_JUMP_SPEED * 0.5f;
+            }
+        } else if (f->crouched) {
+            Hit ch = trace_world(g, world, *p, v3(0, 1, 0), CFG_STAND_H, CFG_RADIUS, id, true);
+            if (!ch.hit) f->crouched = false;
+        }
+        if (f->grounded) pm_friction(v, g_norm, dt);
+        else v->y -= PM_GRAVITY * dt;
+        pm_accelerate(v, in.wish, f->grounded, f->crouched, dt);
+        pm_slide_move(g, world, p, v, dt, id, true);
+
+        /* Spherical player-player separation */
+        for (int i = 0; i < MAX_PLAYERS; i++) {
+            if (!player_active(g, i)) continue;
+            for (int j = i + 1; j < MAX_PLAYERS; j++) {
+                if (!player_active(g, j)) continue;
+                vec3 diff = v3_sub(g->pos[i], g->pos[j]);
+                float d = v3_len(diff), min_d = CFG_BODY_RAD * 2.0f;
+                if (d > 0.0f && d < min_d) {
+                    vec3 push = v3_scale(diff, ((min_d - d) / d) * 0.6f);
+                    vec3 neg = v3_scale(push, -1.0f);
+                    pm_slide_move(g, world, &g->pos[i], &push, 1.0f, i, false);
+                    pm_slide_move(g, world, &g->pos[j], &neg, 1.0f, j, false);
+                }
+            }
+        }
+    }
+}
